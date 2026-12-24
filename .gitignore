@@ -1,0 +1,14 @@
+# env / secrets - NEVER commit real values
+.env
+.env.*
+!.env.example
+
+# deps & build
+node_modules/
+dist/
+coverage/
+
+# logs / local
+*.log
+.DS_Store
+Thumbs.db

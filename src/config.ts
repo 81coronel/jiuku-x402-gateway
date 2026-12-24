@@ -1,0 +1,62 @@
+import { createHash } from "node:crypto";
+
+/**
+ * Gateway configuration.
+ *
+ * All values come from environment variables. See .env.example.
+ *
+ * SECURITY: never commit the real .env. The public repository must not
+ * contain the Jiuku intranet address, wallet keys or any real patient data.
+ */
+
+function required(name: string, fallback?: string): string {
+  const value = process.env[name] ?? fallback;
+  if (!value) {
+    throw new Error(`Missing required env var: ${name}`);
+  }
+  return value;
+}
+
+export const config = {
+  port: Number(process.env.PORT ?? 8080),
+
+  // Kite Chain (EIP-155)
+  // Testnet: chainId 2368, rpc https://rpc-testnet.gokite.ai/
+  // Mainnet: chainId 2366
+  chainId: Number(process.env.CHAIN_ID ?? 2368),
+  rpcUrl: required("KITE_RPC_URL", "https://rpc-testnet.gokite.ai/"),
+
+  // x402 payment parameters
+  payTo: required("PAY_TO", "0x0000000000000000000000000000000000000000"),
+  asset: required(
+    "ASSET_ADDRESS",
+    "0x38129cf4CE5E183eFF248F42A7D345Bb1B47621A", // pieUSD on Kite testnet
+  ),
+  assetName: process.env.ASSET_NAME ?? "pieUSD",
+  assetVersion: process.env.ASSET_VERSION ?? "1",
+  assetDecimals: Number(process.env.ASSET_DECIMALS ?? 6),
+  priceUsd: Number(process.env.PRICE_USD ?? 0.01),
+
+  // x402 facilitator (optional: set VERIFY_MODE=facilitator to use it)
+  facilitatorUrl:
+    process.env.FACILITATOR_URL ?? "https://facilitator.pieverse.io/v2",
+  verifyMode: (process.env.VERIFY_MODE ?? "local") as "local" | "facilitator",
+
+  // Jiuku query backend. NEVER point this at a production service and
+  // commit the URL. Use an env file that is git-ignored.
+  upstreamUrl: required("UPSTREAM_URL", "http://127.0.0.1:8090"),
+  upstreamTimeoutMs: Number(process.env.UPSTREAM_TIMEOUT_MS ?? 15000),
+
+  // Replay protection window (seconds). Nonces are remembered for this long.
+  nonceTtlSeconds: Number(process.env.NONCE_TTL_SECONDS ?? 600),
+};
+
+/** Price in asset base units (USDC-style: 6 decimals). */
+export const priceBaseUnits = BigInt(
+  Math.round(config.priceUsd * 10 ** config.assetDecimals),
+);
+
+/** Deterministic demo salt so mock responses are stable but unique per key. */
+export function demoSalt(key: string): string {
+  return createHash("sha256").update(key).digest("hex").slice(0, 8);
+}

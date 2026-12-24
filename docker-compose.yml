@@ -1,0 +1,26 @@
+services:
+  gateway:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      CHAIN_ID: "2368"
+      KITE_RPC_URL: "https://rpc-testnet.gokite.ai/"
+      PAY_TO: "${PAY_TO:-0x0000000000000000000000000000000000000000}"
+      ASSET_ADDRESS: "0x38129cf4CE5E183eFF248F42A7D345Bb1B47621A"
+      ASSET_NAME: "pieUSD"
+      ASSET_VERSION: "1"
+      PRICE_USD: "0.01"
+      VERIFY_MODE: "${VERIFY_MODE:-local}"
+      UPSTREAM_URL: "http://mock-jiuku:8090"
+    depends_on:
+      - mock-jiuku
+
+  mock-jiuku:
+    build: .
+    command: ["node", "dist/mock/backend.js"]
+    environment:
+      MOCK_PORT: "8090"
+    expose:
+      - "8090"
