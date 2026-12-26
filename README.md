@@ -96,6 +96,26 @@ x-payment-receipt: {"payer":"0x...","amount":"10000","asset":"0x3812...","chainI
 { "ok": true, "simulated": true, "query": {...}, "result": {...} }
 ```
 
+## Agent demo
+
+A complete, runnable agent client lives in [`examples/agent-call.ts`](examples/agent-call.ts). It performs the whole flow automatically: sends the unpaid request, decodes the `402` challenge from `PAYMENT-REQUIRED`, signs an EIP-3009 `TransferWithAuthorization` with [viem](https://viem.sh), retries with `PAYMENT-SIGNATURE`, and prints the data plus the `x-payment-receipt`.
+
+With the mock backend (`npm run mock`) and gateway (`npm run dev`) running:
+
+```bash
+npm run example
+```
+
+```
+[agent] wallet: 0xC3C9...5194
+[agent] 402: pay 10000 base units of pieUSD (0x38129c...) to 0x... on kite-testnet
+[agent] paid retry -> HTTP 200
+[agent] receipt: {"payer":"0xC3C9...","amount":"10000","asset":"0x38129c...","chainId":2368,...}
+[agent] data: { "ok": true, "simulated": true, "result": { "value": 7.2, ... } }
+```
+
+Environment knobs: `GATEWAY_URL` (default `http://127.0.0.1:8080`), `AGENT_PRIVATE_KEY` (a `0x`-prefixed 32-byte key; if unset a throwaway key is generated — demo only), `QUERY_INDICATOR` / `QUERY_COHORT` (default `hba1c` / `t2dm-adult`).
+
 ## Configuration
 
 | Env var | Default | Meaning |
@@ -147,7 +167,7 @@ Covers: valid payment accepted, underpayment rejected, wrong recipient rejected,
 - [ ] `POST /v1/settle` — optional on-chain settlement via the Kite facilitator
 - [ ] Pricing tiers per endpoint / indicator
 - [ ] Redis nonce store for multi-instance deployments
-- [ ] Agent demo client (`examples/agent-call.ts`)
+- [x] Agent demo client (`examples/agent-call.ts`)
 - [ ] Metrics endpoint (`/metrics`)
 
 ## License
