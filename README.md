@@ -116,6 +116,45 @@ npm run example
 
 Environment knobs: `GATEWAY_URL` (default `http://127.0.0.1:8080`), `AGENT_PRIVATE_KEY` (a `0x`-prefixed 32-byte key; if unset a throwaway key is generated — demo only), `QUERY_INDICATOR` / `QUERY_COHORT` (default `hba1c` / `t2dm-adult`).
 
+## Settlement (`POST /v1/settle`)
+
+Paying for a query verifies the EIP-3009 authorization and returns a receipt, but it does **not** broadcast the transfer. Settlement is an explicit, optional step so the gateway can run in verify-only mode (default) or hand the signed authorization to the Kite facilitator for on-chain settlement.
+
+Enable it with `SETTLE_MODE=facilitator` (default is `disabled`, in which case the endpoint answers `501` and never calls out):
+
+```bash
+# same PAYMENT-SIGNATURE used for the query — or {"paymentSignature":"<base64>"} in the JSON body
+curl -i -X POST "http://127.0.0.1:8080/v1/settle" \
+  -H "PAYMENT-SIGNATURE: $(cat payment-signature.b64)"
+```
+
+```
+HTTP/1.1 200 OK
+x-settlement-receipt: {"nonce":"0x...","payer":"0x...","amount":"10000","asset":"0x3812...","chainId":2368,"network":"kite-testnet","txHash":"0x...","settledAt":"...","alreadySettled":false}
+
+{
+  "ok": true,
+  "nonce": "0x...",
+  "payer": "0x...",
+  "amount": "10000",
+  "asset": "0x3812...",
+  "chainId": 2368,
+  "network": "kite-testnet",
+  "txHash": "0x...",
+  "settledAt": "2026-12-27T...",
+  "alreadySettled": false
+}
+```
+
+Behaviour:
+
+- The authorization is re-verified locally before the facilitator is contacted (`amount >= price`, `to == PAY_TO`, time window, signature).
+- The gateway calls `POST {FACILITATOR_URL}/settle` with the standard x402 `{ x402Version, scheme, network, resource, payment }` payload and reads `txHash` (or `transaction`) from the response.
+- **Idempotent**: once a nonce is settled, repeated calls return the recorded receipt with `alreadySettled: true` and never broadcast twice. Concurrent calls for the same nonce are deduplicated.
+- A facilitator rejection or HTTP error answers `502` with an `x-settlement-error` header and does **not** mark the nonce settled, so a retry is allowed.
+- The query receipt (`x-payment-receipt`) includes the authorization `nonce`, so an agent can settle after the fact.
+- `GET /v1/settle/:nonce` looks up the recorded settlement (`txHash`, `settledAt`) for a nonce, or `404` if it was not settled by this gateway.
+
 ## Configuration
 
 | Env var | Default | Meaning |
@@ -128,7 +167,8 @@ Environment knobs: `GATEWAY_URL` (default `http://127.0.0.1:8080`), `AGENT_PRIVA
 | `ASSET_NAME` / `ASSET_VERSION` | `pieUSD` / `1` | EIP-712 domain fields of the asset |
 | `PRICE_USD` | `0.01` | Price per call in USD |
 | `VERIFY_MODE` | `local` | `local` = verify with viem; `facilitator` = also call the Kite x402 facilitator |
-| `FACILITATOR_URL` | `https://facilitator.pieverse.io/v2` | Facilitator endpoint |
+| `FACILITATOR_URL` | `https://facilitator.pieverse.io/v2` | Facilitator endpoint (`/verify` and `/settle`) |
+| `SETTLE_MODE` | `disabled` | `disabled` = `POST /v1/settle` answers `501`; `facilitator` = settle on-chain via the facilitator |
 | `UPSTREAM_URL` | `http://127.0.0.1:8090` | Jiuku query service address |
 | `NONCE_TTL_SECONDS` | `600` | Replay-protection window |
 
@@ -160,11 +200,11 @@ Internet (Agents) -> [ Cloud server :8080 x402 gateway ]
 npm test
 ```
 
-Covers: valid payment accepted, underpayment rejected, wrong recipient rejected, expired authorization rejected, tampered signature rejected, nonce replay rejected.
+Covers: valid payment accepted, underpayment rejected, wrong recipient rejected, expired authorization rejected, tampered signature rejected, nonce replay rejected, and settlement (`POST /v1/settle`): facilitator settle call shape, idempotent retries, body/header signature input, facilitator rejection/error handling, disabled mode, nonce lookup, and query-then-settle end-to-end.
 
 ## Roadmap
 
-- [ ] `POST /v1/settle` — optional on-chain settlement via the Kite facilitator
+- [x] `POST /v1/settle` — optional on-chain settlement via the Kite facilitator
 - [ ] Pricing tiers per endpoint / indicator
 - [ ] Redis nonce store for multi-instance deployments
 - [x] Agent demo client (`examples/agent-call.ts`)

@@ -42,6 +42,15 @@ export const config = {
     process.env.FACILITATOR_URL ?? "https://facilitator.pieverse.io/v2",
   verifyMode: (process.env.VERIFY_MODE ?? "local") as "local" | "facilitator",
 
+  // On-chain settlement via POST /v1/settle.
+  // disabled (default) = endpoint answers 501, no outbound call
+  // facilitator = gateway asks {FACILITATOR_URL}/settle to broadcast EIP-3009
+  settleMode: (
+    (process.env.SETTLE_MODE ?? "disabled").toLowerCase() === "facilitator"
+      ? "facilitator"
+      : "disabled"
+  ) as "disabled" | "facilitator",
+
   // Jiuku query backend. NEVER point this at a production service and
   // commit the URL. Use an env file that is git-ignored.
   upstreamUrl: required("UPSTREAM_URL", "http://127.0.0.1:8090"),
