@@ -1,5 +1,7 @@
-import { config } from "../config.js";
+import { config, priceBaseUnits } from "../config.js";
+import { quotePrice } from "../pricing.js";
 import { networkName } from "./challenge.js";
+import { getNonceMeta } from "./nonce.js";
 import { verifyPayment, type PaymentSignature } from "./verify.js";
 
 /**
@@ -39,6 +41,15 @@ export interface SettleResult {
   status?: number;
 }
 
+export interface SettleOptions {
+  /**
+   * Indicator of the query being settled. Only used when the nonce has no
+   * recorded price (i.e. it was never consumed by a paid query on this
+   * gateway); when omitted the /v1/query endpoint tier (or default) applies.
+   */
+  indicator?: string;
+}
+
 interface FacilitatorSettleResponse {
   success?: boolean;
   txHash?: string;
@@ -70,6 +81,7 @@ export function isSettlementEnabled(): boolean {
 export async function settlePayment(
   payment: PaymentSignature,
   resourceUrl: string,
+  options: SettleOptions = {},
 ): Promise<SettleResult> {
   if (!isSettlementEnabled()) {
     return {
@@ -92,7 +104,7 @@ export async function settlePayment(
     return result.ok ? { ...result, alreadySettled: true } : result;
   }
 
-  const task = doSettle(payment, resourceUrl, key);
+  const task = doSettle(payment, resourceUrl, key, options);
   inFlight.set(key, task);
   try {
     return await task;
@@ -105,9 +117,20 @@ async function doSettle(
   payment: PaymentSignature,
   resourceUrl: string,
   key: string,
+  options: SettleOptions,
 ): Promise<SettleResult> {
   // Re-verify the authorization before asking the facilitator to spend gas.
-  const verified = await verifyPayment(payment, resourceUrl);
+  // The required amount is the tier price recorded when the nonce was
+  // consumed at query time; if the nonce was never seen, fall back to the
+  // /v1/query quote for the supplied indicator (or its endpoint/default tier).
+  const recorded = getNonceMeta(payment.authorization.nonce);
+  const requiredBaseUnits = recorded
+    ? BigInt(recorded.priceBaseUnits)
+    : quotePrice(config.pricing, config.assetDecimals, {
+        endpoint: "/v1/query",
+        indicator: options.indicator,
+      }).priceBaseUnits;
+  const verified = await verifyPayment(payment, resourceUrl, requiredBaseUnits);
   if (!verified.ok) {
     return { ok: false, reason: verified.reason, status: 402 };
   }

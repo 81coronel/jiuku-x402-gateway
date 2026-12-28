@@ -1,6 +1,12 @@
 import { Hono } from "hono";
 import { config } from "./config.js";
 import {
+  describeQuote,
+  extractIndicator,
+  pricingTable,
+  quotePrice,
+} from "./pricing.js";
+import {
   buildPaymentRequired,
   paymentRequiredHeader,
 } from "./payment/challenge.js";
@@ -28,10 +34,13 @@ import { forwardToUpstream } from "./proxy.js";
  *   2. Gateway answers 402 + PAYMENT-REQUIRED (price, payTo, asset)
  *   3. Agent signs an EIP-3009 TransferWithAuthorization (USDC-style)
  *   4. Agent retries with PAYMENT-SIGNATURE
- *   5. Gateway verifies the signature, consumes the nonce, forwards the
- *      request to Jiuku, and returns data + payment receipt headers.
+ *   5. Gateway verifies the signature against the tier-resolved price for
+ *      the request (indicator > endpoint > default, see src/pricing.ts),
+ *      consumes the nonce, forwards the request to Jiuku, and returns data
+ *      + payment receipt headers.
  *   6. Optionally, the same PAYMENT-SIGNATURE can be posted to
  *      POST /v1/settle to broadcast the transfer via the Kite facilitator.
+ *   7. GET /v1/pricing (free) lists the configured tiers for agents.
  *
  * The app is exported separately from the server bootstrap (index.ts) so
  * integration tests can exercise routes without binding a fixed port.
@@ -48,6 +57,24 @@ app.get("/healthz", (c) =>
     settleMode: config.settleMode,
     noncesTracked: nonceCount(),
     settlements: settlementCount(),
+    pricing: {
+      defaultUsd: config.pricing.defaultUsd,
+      endpoints: Object.keys(config.pricing.endpoints),
+      indicators: Object.keys(config.pricing.indicators),
+    },
+  }),
+);
+
+// ---- pricing discovery (free, registered BEFORE the /v1/* wildcard) --------
+
+// Agents can read the tier table before paying, so they know what a given
+// indicator / endpoint will cost in asset base units.
+app.get("/v1/pricing", (c) =>
+  c.json({
+    ok: true,
+    asset: config.asset,
+    assetDecimals: config.assetDecimals,
+    ...pricingTable(config.pricing, config.assetDecimals),
   }),
 );
 
@@ -66,14 +93,14 @@ app.post("/v1/settle", async (c) => {
     );
   }
 
+  const body = (await c.req.json().catch(() => null)) as {
+    paymentSignature?: unknown;
+    indicator?: unknown;
+  } | null;
+
   let header = c.req.header("payment-signature");
-  if (!header) {
-    const body = (await c.req.json().catch(() => null)) as {
-      paymentSignature?: unknown;
-    } | null;
-    if (body && typeof body.paymentSignature === "string") {
-      header = body.paymentSignature;
-    }
+  if (!header && body && typeof body.paymentSignature === "string") {
+    header = body.paymentSignature;
   }
   if (!header) {
     return c.json(
@@ -90,8 +117,15 @@ app.post("/v1/settle", async (c) => {
     return c.json({ error: "malformed PAYMENT-SIGNATURE" }, 400);
   }
 
+  // Optional indicator lets settlement price a nonce that was never consumed
+  // by a paid query (otherwise the recorded query price / default applies).
+  const indicator =
+    (typeof body?.indicator === "string" && body.indicator.trim()) ||
+    c.req.query("indicator") ||
+    undefined;
+
   const resourceUrl = new URL(c.req.url).toString();
-  const result = await settlePayment(payment, resourceUrl);
+  const result = await settlePayment(payment, resourceUrl, { indicator });
   if (!result.ok || !result.record) {
     c.header("x-settlement-error", result.reason ?? "unknown");
     return c.json(
@@ -124,24 +158,38 @@ app.get("/v1/settle/:nonce", (c) => {
 
 // Everything else under /v1/* is monetized.
 app.all("/v1/*", async (c) => {
-  const resourceUrl = new URL(c.req.url).toString();
+  const url = new URL(c.req.url);
+  const resourceUrl = url.toString();
   const paymentHeader = c.req.header("payment-signature");
 
-  // No payment -> 402 challenge.
+  // Read the raw body once: it is both the pricing input (the `indicator`
+  // field selects the tier) and the payload forwarded upstream after payment.
+  const rawBody = await c.req.arrayBuffer();
+  const indicator = extractIndicator(c.req.query("indicator"), rawBody);
+  const quote = quotePrice(config.pricing, config.assetDecimals, {
+    endpoint: url.pathname,
+    indicator,
+  });
+
+  // No payment -> 402 challenge quoting the tier-resolved price.
   if (!paymentHeader) {
-    const payload = buildPaymentRequired(resourceUrl);
+    const payload = buildPaymentRequired(
+      resourceUrl,
+      quote.priceBaseUnits,
+      describeQuote(quote),
+    );
     c.header("payment-required", paymentRequiredHeader(payload));
     c.status(402);
     return c.json(payload);
   }
 
-  // Parse and verify the payment.
+  // Parse and verify the payment against the quoted amount.
   const payment = parsePaymentSignature(paymentHeader);
   if (!payment) {
     return c.json({ error: "malformed PAYMENT-SIGNATURE" }, 400);
   }
 
-  const result = await verifyPayment(payment, resourceUrl);
+  const result = await verifyPayment(payment, resourceUrl, quote.priceBaseUnits);
   if (!result.ok) {
     c.header("x-payment-error", result.reason ?? "unknown");
     return c.json(
@@ -150,14 +198,21 @@ app.all("/v1/*", async (c) => {
     );
   }
 
-  // Replay protection: one authorization, one call.
-  if (!consumeNonce(payment.authorization.nonce)) {
+  // Replay protection: one authorization, one call. Remember the price
+  // quote so settlement can re-verify against the same tier price.
+  if (
+    !consumeNonce(payment.authorization.nonce, {
+      priceBaseUnits: quote.priceBaseUnits.toString(),
+      tier: quote.tier,
+      endpoint: quote.endpoint,
+      indicator: quote.indicator,
+    })
+  ) {
     return c.json({ error: "nonce already used (replay detected)" }, 402);
   }
 
   // Verified -> forward to Jiuku.
-  const path = new URL(c.req.url).pathname + new URL(c.req.url).search;
-  const rawBody = await c.req.arrayBuffer();
+  const path = url.pathname + url.search;
   let upstream: Response;
   try {
     upstream = await forwardToUpstream(
@@ -179,12 +234,17 @@ app.all("/v1/*", async (c) => {
     );
   }
 
-  // Attach a payment receipt (nonce lets the caller settle later).
+  // Attach a payment receipt (nonce lets the caller settle later; price /
+  // tier / indicator record which quote was paid).
   upstream.headers.set(
     "x-payment-receipt",
     JSON.stringify({
       payer: result.payer,
       amount: result.amount?.toString() ?? "0",
+      price: quote.priceBaseUnits.toString(),
+      priceUsd: quote.priceUsd,
+      tier: quote.tier,
+      indicator: quote.indicator,
       asset: config.asset,
       chainId: config.chainId,
       nonce: payment.authorization.nonce,

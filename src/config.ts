@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { parsePricingTiers, usdToBaseUnits } from "./pricing.js";
 
 /**
  * Gateway configuration.
@@ -16,6 +17,8 @@ function required(name: string, fallback?: string): string {
   }
   return value;
 }
+
+const defaultPriceUsd = Number(process.env.PRICE_USD ?? 0.01);
 
 export const config = {
   port: Number(process.env.PORT ?? 8080),
@@ -35,7 +38,12 @@ export const config = {
   assetName: process.env.ASSET_NAME ?? "pieUSD",
   assetVersion: process.env.ASSET_VERSION ?? "1",
   assetDecimals: Number(process.env.ASSET_DECIMALS ?? 6),
-  priceUsd: Number(process.env.PRICE_USD ?? 0.01),
+  priceUsd: defaultPriceUsd,
+  // Tiered pricing per endpoint / indicator. PRICING_TIERS is a compact
+  // "default=0.01,indicator:hba1c=0.05,endpoint:/v1/query=0.02" string.
+  // Unset/blank -> a single default tier priced at PRICE_USD.
+  // Precedence: indicator > endpoint > default. See src/pricing.ts.
+  pricing: parsePricingTiers(process.env.PRICING_TIERS, defaultPriceUsd),
 
   // x402 facilitator (optional: set VERIFY_MODE=facilitator to use it)
   facilitatorUrl:
@@ -60,9 +68,10 @@ export const config = {
   nonceTtlSeconds: Number(process.env.NONCE_TTL_SECONDS ?? 600),
 };
 
-/** Price in asset base units (USDC-style: 6 decimals). */
-export const priceBaseUnits = BigInt(
-  Math.round(config.priceUsd * 10 ** config.assetDecimals),
+/** Default-tier price in asset base units (USDC-style: 6 decimals). */
+export const priceBaseUnits = usdToBaseUnits(
+  config.pricing.defaultUsd,
+  config.assetDecimals,
 );
 
 /** Deterministic demo salt so mock responses are stable but unique per key. */

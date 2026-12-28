@@ -91,9 +91,18 @@ export function parsePaymentSignature(header: string): PaymentSignature | null {
   }
 }
 
+/**
+ * Verify an EIP-3009 payment against a required amount.
+ *
+ * `requiredBaseUnits` is the tier-resolved price for the request (indicator /
+ * endpoint / default, see src/pricing.ts); it defaults to the default-tier
+ * price for callers that do not have request context (e.g. settlement
+ * fallback when the nonce was never seen at query time).
+ */
 export async function verifyPayment(
   payment: PaymentSignature,
   resourceUrl: string,
+  requiredBaseUnits: bigint = priceBaseUnits,
 ): Promise<VerifyResult> {
   const auth = payment.authorization;
 
@@ -104,8 +113,11 @@ export async function verifyPayment(
   } catch {
     return { ok: false, reason: "invalid value" };
   }
-  if (value < priceBaseUnits) {
-    return { ok: false, reason: "amount below price" };
+  if (value < requiredBaseUnits) {
+    return {
+      ok: false,
+      reason: `amount below price (need ${requiredBaseUnits}, got ${value})`,
+    };
   }
 
   // 2. Funds go to the gateway wallet.

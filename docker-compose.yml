@@ -12,6 +12,7 @@ services:
       ASSET_NAME: "pieUSD"
       ASSET_VERSION: "1"
       PRICE_USD: "0.01"
+      PRICING_TIERS: "${PRICING_TIERS:-}"
       VERIFY_MODE: "${VERIFY_MODE:-local}"
       UPSTREAM_URL: "http://mock-jiuku:8090"
     depends_on:

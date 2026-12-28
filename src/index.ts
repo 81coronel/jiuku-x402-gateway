@@ -12,6 +12,8 @@ serve({ fetch: app.fetch, port: config.port }, (info) => {
     `[jiuku-x402-gateway] listening on :${info.port} ` +
       `(chainId ${config.chainId}, payTo ${config.payTo}, ` +
       `upstream ${config.upstreamUrl}, verify ${config.verifyMode}, ` +
-      `settle ${config.settleMode})`,
+      `settle ${config.settleMode}, pricing default $${config.pricing.defaultUsd} ` +
+      `(${Object.keys(config.pricing.indicators).length} indicator / ` +
+      `${Object.keys(config.pricing.endpoints).length} endpoint tiers))`,
   );
 });
