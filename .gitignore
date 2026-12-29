@@ -12,3 +12,6 @@ coverage/
 *.log
 .DS_Store
 Thumbs.db
+
+# file-backed nonce store (runtime state, not source)
+.data/

@@ -14,7 +14,16 @@ services:
       PRICE_USD: "0.01"
       PRICING_TIERS: "${PRICING_TIERS:-}"
       VERIFY_MODE: "${VERIFY_MODE:-local}"
+      SETTLE_MODE: "${SETTLE_MODE:-disabled}"
       UPSTREAM_URL: "http://mock-jiuku:8090"
+      # Replay-protection store. The container defaults to the file store so
+      # consumed nonces survive a restart; set NONCE_STORE=redis + REDIS_URL
+      # for multi-instance deployments.
+      NONCE_STORE: "${NONCE_STORE:-file}"
+      NONCE_FILE: "/app/.data/nonces.json"
+      NONCE_TTL_SECONDS: "${NONCE_TTL_SECONDS:-600}"
+    volumes:
+      - gateway-data:/app/.data
     depends_on:
       - mock-jiuku
 
@@ -25,3 +34,6 @@ services:
       MOCK_PORT: "8090"
     expose:
       - "8090"
+
+volumes:
+  gateway-data:

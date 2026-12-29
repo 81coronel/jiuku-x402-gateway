@@ -36,7 +36,7 @@ sequenceDiagram
     G-->>A: 6. data + X-Payment-Receipt
 ```
 
-- **Gateway** (this repo): Hono + viem, verifies EIP-3009 signatures, tracks nonces for replay protection, reverse-proxies to upstream.
+- **Gateway** (this repo): Hono + viem, verifies EIP-3009 signatures, tracks nonces for replay protection (pluggable memory / file / Redis store), reverse-proxies to upstream.
 - **Upstream** (`UPSTREAM_URL`): the real Jiuku service in production; a **synthetic mock backend** ships in this repo for demos.
 - **Chain**: Kite Chain — testnet `2368` (`pieUSD`), mainnet `2366` (`USDC.e`).
 
@@ -187,6 +187,39 @@ Behaviour:
 - Invalid `PRICING_TIERS` entries (unknown prefix, non-positive or non-numeric price) throw at startup so the gateway never silently charges the wrong amount.
 - Leave `PRICING_TIERS` unset to keep the previous flat `PRICE_USD` behaviour (single default tier).
 
+## Nonce persistence (memory / file / Redis)
+
+Replay protection relies on remembering every authorization nonce that has been spent. The store behind that check is pluggable via `NONCE_STORE`:
+
+| `NONCE_STORE` | Backing store | Survives restart | Multi-instance | Use when |
+|---|---|---|---|---|
+| `memory` (default) | process-local `Map` | ✗ | ✗ | local dev, single process |
+| `file` | JSON file at `NONCE_FILE`, atomic rewrite (temp + rename) | ✓ | ✗ (single writer) | one gateway host / docker container with a volume |
+| `redis` | Redis keys `SET ... NX PX <ttl>` | ✓ | ✓ | several gateway replicas behind a load balancer |
+
+```bash
+# single host, keep nonces across restarts
+NONCE_STORE=file
+NONCE_FILE=.data/nonces.json      # git-ignored, relative to the working dir
+
+# multi-instance, shared replay-protection view
+NONCE_STORE=redis
+REDIS_URL=redis://:password@redis.internal:6379/0   # rediss:// for TLS
+NONCE_KEY_PREFIX=jiuku:x402:nonce:
+```
+
+Behaviour:
+
+- The interface (`consume(key, ttlMs, meta)` / `getMeta(key)` / `count()`) is async in every backend, so the route (`app.ts`) and settlement (`settle.ts`) await the nonce check. `consumeNonce` / `getNonceMeta` / `nonceCount` in `src/payment/nonce.ts` are the facade over the active store.
+- **File store**: the whole store is one JSON document (`{ "version": 1, "nonces": { "<nonce>": { "expiresAt", "meta" } } }`), written atomically via a temp file + rename. Mutations inside one process are serialised through a promise chain; expired entries are pruned on the next mutation. A missing file is an empty store; a **corrupt or unexpected file throws** instead of being treated as empty — replay protection fails closed rather than silently resetting. Several gateway processes must not share one file (last writer wins would drop entries) — use Redis for that.
+- **Redis store**: zero extra dependencies — a small built-in RESP2 client over `node:net`/`node:tls`. `consume` is a single atomic `SET <prefix><nonce> <json> NX PX <ttlMs>` (returns `OK` or nil), so concurrent requests on different replicas can never both win. `getMeta` is `GET`, `count` is a `SCAN` loop over `<prefix>*`. TTL is enforced by Redis itself. `REDIS_URL` supports `redis://host:port`, `redis://:password@host:port/db`, `redis://user:password@host:port/db` and `rediss://` (TLS); the client reconnects transparently if the connection drops.
+- The per-nonce price quote (`priceBaseUnits`, `tier`, `endpoint`, `indicator`) is persisted alongside the nonce in all three stores, so settlement re-verifies against the recorded tier price even after a restart or on another replica.
+- `GET /healthz` reports the active backend (`nonceStore`) and the number of live entries (`noncesTracked`).
+- The docker-compose file defaults to the file store on a named volume (`gateway-data`); `docker compose` users get restart-safe replay protection without extra services.
+- Unknown `NONCE_STORE` values throw at startup so a typo never silently falls back to the in-memory store.
+
+> Scope note: settlement records (`GET /v1/settle/:nonce`) are still kept in memory per instance; only nonce replay protection is pluggable today.
+
 ## Configuration
 
 | Env var | Default | Meaning |
@@ -204,6 +237,10 @@ Behaviour:
 | `SETTLE_MODE` | `disabled` | `disabled` = `POST /v1/settle` answers `501`; `facilitator` = settle on-chain via the facilitator |
 | `UPSTREAM_URL` | `http://127.0.0.1:8090` | Jiuku query service address |
 | `NONCE_TTL_SECONDS` | `600` | Replay-protection window |
+| `NONCE_STORE` | `memory` | Replay-protection backend: `memory` / `file` / `redis` |
+| `NONCE_FILE` | `.data/nonces.json` | JSON file used when `NONCE_STORE=file` |
+| `REDIS_URL` | `redis://127.0.0.1:6379` | Redis connection when `NONCE_STORE=redis` (`redis://`, `rediss://`) |
+| `NONCE_KEY_PREFIX` | `jiuku:x402:nonce:` | Redis key prefix when `NONCE_STORE=redis` |
 
 ## Production deployment (cloud gateway + private upstream)
 
@@ -224,7 +261,7 @@ Internet (Agents) -> [ Cloud server :8080 x402 gateway ]
 
 - **No real patient data** in this repository — the bundled backend returns clearly-labelled synthetic values (`"simulated": true`).
 - **No secrets committed** — `.env` is git-ignored; `PAY_TO` is a public receiving address, not a key.
-- Replay protection: each authorization nonce is consumed once (in-memory store; use Redis/DB for multi-instance).
+- Replay protection: each authorization nonce is consumed once; the store is pluggable (`NONCE_STORE=memory|file|redis`) — use `file` to survive restarts and `redis` for multi-instance deployments.
 - The gateway verifies `amount >= price`, `to == PAY_TO`, the validity window, and the EIP-712 signature before forwarding.
 
 ## Tests
@@ -233,13 +270,13 @@ Internet (Agents) -> [ Cloud server :8080 x402 gateway ]
 npm test
 ```
 
-Covers: valid payment accepted, underpayment rejected, wrong recipient rejected, expired authorization rejected, tampered signature rejected, nonce replay rejected, settlement (`POST /v1/settle`): facilitator settle call shape, idempotent retries, body/header signature input, facilitator rejection/error handling, disabled mode, nonce lookup, and query-then-settle end-to-end; tiered pricing (`test/pricing.test.ts`): `PRICING_TIERS` parsing and validation, precedence (indicator > endpoint > default), indicator extraction from body vs query string, per-tier `402` quotes, per-tier verification/receipts, `GET /v1/pricing`, nonce price metadata, and settlement re-verification against the recorded tier price.
+Covers: valid payment accepted, underpayment rejected, wrong recipient rejected, expired authorization rejected, tampered signature rejected, nonce replay rejected, settlement (`POST /v1/settle`): facilitator settle call shape, idempotent retries, body/header signature input, facilitator rejection/error handling, disabled mode, nonce lookup, and query-then-settle end-to-end; tiered pricing (`test/pricing.test.ts`): `PRICING_TIERS` parsing and validation, precedence (indicator > endpoint > default), indicator extraction from body vs query string, per-tier `402` quotes, per-tier verification/receipts, `GET /v1/pricing`, nonce price metadata, and settlement re-verification against the recorded tier price; nonce persistence (`test/nonce.test.ts`): `MemoryNonceStore` / `FileNonceStore` / `RedisNonceStore` semantics (consume once, replay rejection, TTL expiry, metadata round-trip), file store restart survival, atomic concurrent writes, fail-closed corrupt file, Redis `SET NX PX` command shape, `SCAN` counting, prefix isolation, AUTH/SELECT from `REDIS_URL`, reconnect after a dropped connection, `NONCE_STORE` parsing, and HTTP replay rejection across a simulated restart.
 
 ## Roadmap
 
 - [x] `POST /v1/settle` — optional on-chain settlement via the Kite facilitator
 - [x] Pricing tiers per endpoint / indicator
-- [ ] Redis nonce store for multi-instance deployments
+- [x] Pluggable nonce store: file + Redis adapters for restarts and multi-instance deployments
 - [x] Agent demo client (`examples/agent-call.ts`)
 - [ ] Metrics endpoint (`/metrics`)
 

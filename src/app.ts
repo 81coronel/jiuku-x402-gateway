@@ -14,7 +14,7 @@ import {
   parsePaymentSignature,
   verifyPayment,
 } from "./payment/verify.js";
-import { consumeNonce, nonceCount } from "./payment/nonce.js";
+import { consumeNonce, getNonceStore, nonceCount } from "./payment/nonce.js";
 import {
   getSettlement,
   isSettlementEnabled,
@@ -48,14 +48,15 @@ import { forwardToUpstream } from "./proxy.js";
 
 export const app = new Hono();
 
-app.get("/healthz", (c) =>
+app.get("/healthz", async (c) =>
   c.json({
     ok: true,
     service: "jiuku-x402-gateway",
     chainId: config.chainId,
     verifyMode: config.verifyMode,
     settleMode: config.settleMode,
-    noncesTracked: nonceCount(),
+    nonceStore: getNonceStore().kind,
+    noncesTracked: await nonceCount(),
     settlements: settlementCount(),
     pricing: {
       defaultUsd: config.pricing.defaultUsd,
@@ -200,13 +201,14 @@ app.all("/v1/*", async (c) => {
 
   // Replay protection: one authorization, one call. Remember the price
   // quote so settlement can re-verify against the same tier price.
+  // The nonce store may be file- or Redis-backed (NONCE_STORE), hence await.
   if (
-    !consumeNonce(payment.authorization.nonce, {
+    !(await consumeNonce(payment.authorization.nonce, {
       priceBaseUnits: quote.priceBaseUnits.toString(),
       tier: quote.tier,
       endpoint: quote.endpoint,
       indicator: quote.indicator,
-    })
+    }))
   ) {
     return c.json({ error: "nonce already used (replay detected)" }, 402);
   }

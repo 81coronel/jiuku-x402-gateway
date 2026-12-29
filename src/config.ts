@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { parsePricingTiers, usdToBaseUnits } from "./pricing.js";
+import type { NonceStoreKind } from "./payment/stores/types.js";
 
 /**
  * Gateway configuration.
@@ -19,6 +20,22 @@ function required(name: string, fallback?: string): string {
 }
 
 const defaultPriceUsd = Number(process.env.PRICE_USD ?? 0.01);
+
+/**
+ * NONCE_STORE selects the replay-protection backend:
+ *   memory (default) | file | redis
+ * Unknown values throw at startup so a typo can never silently fall back to
+ * an in-memory store in a multi-instance deployment.
+ */
+export function parseNonceStoreKind(raw: string | undefined): NonceStoreKind {
+  const value = (raw ?? "memory").trim().toLowerCase();
+  if (value === "" || value === "memory" || value === "mem") return "memory";
+  if (value === "file") return "file";
+  if (value === "redis") return "redis";
+  throw new Error(
+    `Invalid NONCE_STORE "${raw}": expected memory | file | redis`,
+  );
+}
 
 export const config = {
   port: Number(process.env.PORT ?? 8080),
@@ -66,6 +83,15 @@ export const config = {
 
   // Replay protection window (seconds). Nonces are remembered for this long.
   nonceTtlSeconds: Number(process.env.NONCE_TTL_SECONDS ?? 600),
+
+  // Replay-protection store backend.
+  //   memory = process-local (default, single instance)
+  //   file   = JSON file at NONCE_FILE (survives restarts, single host)
+  //   redis  = shared Redis at REDIS_URL with key prefix NONCE_KEY_PREFIX
+  nonceStore: parseNonceStoreKind(process.env.NONCE_STORE),
+  nonceFile: process.env.NONCE_FILE ?? ".data/nonces.json",
+  redisUrl: process.env.REDIS_URL ?? "redis://127.0.0.1:6379",
+  nonceKeyPrefix: process.env.NONCE_KEY_PREFIX ?? "jiuku:x402:nonce:",
 };
 
 /** Default-tier price in asset base units (USDC-style: 6 decimals). */

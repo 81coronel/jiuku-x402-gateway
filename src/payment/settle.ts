@@ -123,7 +123,7 @@ async function doSettle(
   // The required amount is the tier price recorded when the nonce was
   // consumed at query time; if the nonce was never seen, fall back to the
   // /v1/query quote for the supplied indicator (or its endpoint/default tier).
-  const recorded = getNonceMeta(payment.authorization.nonce);
+  const recorded = await getNonceMeta(payment.authorization.nonce);
   const requiredBaseUnits = recorded
     ? BigInt(recorded.priceBaseUnits)
     : quotePrice(config.pricing, config.assetDecimals, {

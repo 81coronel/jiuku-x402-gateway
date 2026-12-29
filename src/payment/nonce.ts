@@ -1,60 +1,81 @@
 import { config } from "../config.js";
+import {
+  createNonceStore,
+  type NonceMeta,
+  type NonceStore,
+} from "./stores/index.js";
+
+export type { NonceMeta, NonceStore, NonceStoreKind } from "./stores/index.js";
 
 /**
  * Replay protection: a signed authorization must be accepted at most once.
  *
- * The nonce store is in-memory. For a single gateway instance this is
- * sufficient; a multi-instance deployment should swap this for Redis or
- * a database. Entries expire after NONCE_TTL_SECONDS.
+ * This module is the facade used by the routes (app.ts) and settlement
+ * (settle.ts). The actual storage is pluggable via NONCE_STORE:
+ *
+ *   memory  process-local Map (default; lost on restart)
+ *   file    JSON file on disk (survives restarts; single host)
+ *   redis   shared Redis keys with TTL (multi-instance)
  *
  * Each consumed nonce also remembers the price quote that accepted it
  * (tier, indicator, required amount in base units). Settlement re-verifies
  * the same authorization and uses this recorded price, so a tier-priced
  * query (e.g. hba1c at $0.05) cannot be settled later against the cheaper
- * default price.
+ * default price. All stores persist that metadata alongside the nonce.
  */
 
-export interface NonceMeta {
-  /** Required amount in asset base units, as a decimal string. */
-  priceBaseUnits: string;
-  /** Which pricing tier matched ("indicator" | "endpoint" | "default"). */
-  tier?: string;
-  /** Request path the nonce was consumed on. */
-  endpoint?: string;
-  /** Indicator that selected the price, when any. */
-  indicator?: string;
+let store: NonceStore | null = null;
+
+/** The active nonce store (lazily built from config on first use). */
+export function getNonceStore(): NonceStore {
+  if (!store) {
+    store = createNonceStore({
+      kind: config.nonceStore,
+      filePath: config.nonceFile,
+      redisUrl: config.redisUrl,
+      keyPrefix: config.nonceKeyPrefix,
+    });
+  }
+  return store;
 }
 
-interface NonceEntry {
-  expiresAt: number;
-  meta?: NonceMeta;
+/**
+ * Replace the active store (tests, or an operator wiring a custom store).
+ * Pass null to fall back to the config-selected store on next use.
+ */
+export function setNonceStore(next: NonceStore | null): void {
+  store = next;
 }
 
-const seen = new Map<string, NonceEntry>();
-
-export function consumeNonce(nonce: string, meta?: NonceMeta): boolean {
-  const now = Date.now();
-  // Lazy expiry pass.
-  for (const [key, entry] of seen) {
-    if (entry.expiresAt < now) seen.delete(key);
-  }
-  const key = nonce.toLowerCase();
-  if (seen.has(key)) {
-    return false;
-  }
-  seen.set(key, { expiresAt: now + config.nonceTtlSeconds * 1000, meta });
-  return true;
+/** Mark `nonce` as consumed; false means replay (already used, still live). */
+export async function consumeNonce(
+  nonce: string,
+  meta?: NonceMeta,
+): Promise<boolean> {
+  return getNonceStore().consume(
+    nonce.toLowerCase(),
+    config.nonceTtlSeconds * 1000,
+    meta,
+  );
 }
 
 /** Metadata recorded when the nonce was consumed, if it is still live. */
-export function getNonceMeta(nonce: string): NonceMeta | undefined {
-  const entry = seen.get(nonce.toLowerCase());
-  if (!entry || entry.expiresAt < Date.now()) {
-    return undefined;
-  }
-  return entry.meta;
+export async function getNonceMeta(
+  nonce: string,
+): Promise<NonceMeta | undefined> {
+  return getNonceStore().getMeta(nonce.toLowerCase());
 }
 
-export function nonceCount(): number {
-  return seen.size;
+/** Number of live nonce entries currently tracked. */
+export async function nonceCount(): Promise<number> {
+  return getNonceStore().count();
+}
+
+/** Close the active store (graceful shutdown / tests). */
+export async function closeNonceStore(): Promise<void> {
+  if (store) {
+    const active = store;
+    store = null;
+    await active.close();
+  }
 }

@@ -363,7 +363,7 @@ describe("extractIndicator", () => {
 });
 
 describe("nonce metadata", () => {
-  it("records the price quote when a nonce is consumed", () => {
+  it("records the price quote when a nonce is consumed", async () => {
     const nonce = randomNonce();
     const meta = {
       priceBaseUnits: "50000",
@@ -371,14 +371,14 @@ describe("nonce metadata", () => {
       endpoint: "/v1/query",
       indicator: "hba1c",
     };
-    expect(consumeNonce(nonce, meta)).toBe(true);
-    expect(getNonceMeta(nonce)).toEqual(meta);
-    expect(getNonceMeta(nonce.toUpperCase().replace("0X", "0x"))).toEqual(meta);
-    expect(consumeNonce(nonce)).toBe(false);
+    expect(await consumeNonce(nonce, meta)).toBe(true);
+    expect(await getNonceMeta(nonce)).toEqual(meta);
+    expect(await getNonceMeta(nonce.toUpperCase().replace("0X", "0x"))).toEqual(meta);
+    expect(await consumeNonce(nonce)).toBe(false);
   });
 
-  it("returns undefined for an unknown nonce", () => {
-    expect(getNonceMeta(randomNonce())).toBeUndefined();
+  it("returns undefined for an unknown nonce", async () => {
+    expect(await getNonceMeta(randomNonce())).toBeUndefined();
   });
 });
 
@@ -567,7 +567,7 @@ describe("settlement with tiered pricing", () => {
     // Nonce was accepted for a 60000-base-unit quote; a 50000 authorization
     // must not settle afterwards.
     const payment = await signPayment({ value: "50000" });
-    consumeNonce(payment.authorization.nonce, {
+    await consumeNonce(payment.authorization.nonce, {
       priceBaseUnits: "60000",
       tier: "indicator",
       endpoint: "/v1/query",

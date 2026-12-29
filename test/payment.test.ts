@@ -116,15 +116,15 @@ describe("verifyPayment", () => {
 });
 
 describe("consumeNonce", () => {
-  it("allows a nonce once and rejects replays", () => {
+  it("allows a nonce once and rejects replays", async () => {
     const nonce = "0x" + "ab".repeat(32);
-    expect(consumeNonce(nonce)).toBe(true);
-    expect(consumeNonce(nonce)).toBe(false);
+    expect(await consumeNonce(nonce)).toBe(true);
+    expect(await consumeNonce(nonce)).toBe(false);
   });
 
-  it("treats nonces case-insensitively", () => {
+  it("treats nonces case-insensitively", async () => {
     const nonce = "0x" + "CD".repeat(32);
-    expect(consumeNonce(nonce)).toBe(true);
-    expect(consumeNonce(nonce.toLowerCase())).toBe(false);
+    expect(await consumeNonce(nonce)).toBe(true);
+    expect(await consumeNonce(nonce.toLowerCase())).toBe(false);
   });
 });
