@@ -22,6 +22,9 @@ services:
       NONCE_STORE: "${NONCE_STORE:-file}"
       NONCE_FILE: "/app/.data/nonces.json"
       NONCE_TTL_SECONDS: "${NONCE_TTL_SECONDS:-600}"
+      # Prometheus metrics at GET /metrics (set METRICS_TOKEN to require a bearer token).
+      METRICS_ENABLED: "${METRICS_ENABLED:-true}"
+      METRICS_TOKEN: "${METRICS_TOKEN:-}"
     volumes:
       - gateway-data:/app/.data
     depends_on:

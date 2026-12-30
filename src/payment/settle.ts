@@ -1,4 +1,5 @@
 import { config, priceBaseUnits } from "../config.js";
+import { normalizeSettlementOutcome, settlementDuration, settlements } from "../metrics.js";
 import { quotePrice } from "../pricing.js";
 import { networkName } from "./challenge.js";
 import { getNonceMeta } from "./nonce.js";
@@ -78,10 +79,35 @@ export function isSettlementEnabled(): boolean {
   return config.settleMode === "facilitator";
 }
 
+/**
+ * Settle a verified payment. Instrumented wrapper around `settlePaymentInner`
+ * so every attempt (including "already settled" and "disabled" outcomes) is
+ * counted in `x402_settlements_total` and timed in
+ * `x402_settlement_duration_seconds`.
+ */
 export async function settlePayment(
   payment: PaymentSignature,
   resourceUrl: string,
   options: SettleOptions = {},
+): Promise<SettleResult> {
+  const started = process.hrtime.bigint();
+  const result = await settlePaymentInner(payment, resourceUrl, options);
+  const outcome =
+    !result.ok && result.status === 501
+      ? "disabled"
+      : normalizeSettlementOutcome(result);
+  settlements.inc({ outcome });
+  settlementDuration.observe(
+    { outcome },
+    Number(process.hrtime.bigint() - started) / 1e9,
+  );
+  return result;
+}
+
+async function settlePaymentInner(
+  payment: PaymentSignature,
+  resourceUrl: string,
+  options: SettleOptions,
 ): Promise<SettleResult> {
   if (!isSettlementEnabled()) {
     return {

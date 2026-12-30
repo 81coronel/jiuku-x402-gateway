@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { parsePricingTiers, usdToBaseUnits } from "./pricing.js";
 import type { NonceStoreKind } from "./payment/stores/types.js";
 
@@ -37,7 +38,30 @@ export function parseNonceStoreKind(raw: string | undefined): NonceStoreKind {
   );
 }
 
+/** Parse a boolean env var; unknown/blank falls back to `fallback`. */
+export function parseBool(raw: string | undefined, fallback: boolean): boolean {
+  const value = (raw ?? "").trim().toLowerCase();
+  if (value === "") return fallback;
+  if (["1", "true", "yes", "on"].includes(value)) return true;
+  if (["0", "false", "no", "off"].includes(value)) return false;
+  throw new Error(
+    `Invalid boolean env value "${raw}": expected true/false (or 1/0, yes/no, on/off)`,
+  );
+}
+
+/** Package version, read from package.json (works from src/ and dist/). */
+function readPackageVersion(): string {
+  try {
+    const raw = readFileSync(new URL("../package.json", import.meta.url), "utf8");
+    const pkg = JSON.parse(raw) as { version?: string };
+    return typeof pkg.version === "string" && pkg.version ? pkg.version : "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
+
 export const config = {
+  version: readPackageVersion(),
   port: Number(process.env.PORT ?? 8080),
 
   // Kite Chain (EIP-155)
@@ -92,6 +116,12 @@ export const config = {
   nonceFile: process.env.NONCE_FILE ?? ".data/nonces.json",
   redisUrl: process.env.REDIS_URL ?? "redis://127.0.0.1:6379",
   nonceKeyPrefix: process.env.NONCE_KEY_PREFIX ?? "jiuku:x402:nonce:",
+
+  // Metrics endpoint (GET /metrics). Enabled by default; METRICS_ENABLED=false
+  // makes it answer 404. When METRICS_TOKEN is set, scrapes must present it as
+  // `Authorization: Bearer <token>` (or the X-Metrics-Token header).
+  metricsEnabled: parseBool(process.env.METRICS_ENABLED, true),
+  metricsToken: (process.env.METRICS_TOKEN ?? "").trim(),
 };
 
 /** Default-tier price in asset base units (USDC-style: 6 decimals). */

@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { config } from "./config.js";
 import {
@@ -22,6 +23,24 @@ import {
   settlementCount,
 } from "./payment/settle.js";
 import { forwardToUpstream } from "./proxy.js";
+import {
+  httpRequestDuration,
+  httpRequests,
+  malformedPayments,
+  normalizeRejectReason,
+  normalizeRoute,
+  paymentChallenges,
+  paymentsRejected,
+  paymentsVerified,
+  queriesServed,
+  registry,
+  renderGauges,
+  replaysRejected,
+  revenueBaseUnits,
+  settlements,
+  upstreamErrors,
+  type GaugeDefinition,
+} from "./metrics.js";
 
 /**
  * Jiuku x402 Gateway (HTTP app)
@@ -41,12 +60,115 @@ import { forwardToUpstream } from "./proxy.js";
  *   6. Optionally, the same PAYMENT-SIGNATURE can be posted to
  *      POST /v1/settle to broadcast the transfer via the Kite facilitator.
  *   7. GET /v1/pricing (free) lists the configured tiers for agents.
+ *   8. GET /metrics exposes Prometheus-format process metrics (request,
+ *      challenge, verification, replay, upstream and settlement counters
+ *      plus runtime gauges) for operators; JSON via ?format=json.
  *
  * The app is exported separately from the server bootstrap (index.ts) so
  * integration tests can exercise routes without binding a fixed port.
  */
 
 export const app = new Hono();
+
+// ---- request metrics (first middleware: wraps every route) -----------------
+
+app.use("*", async (c, next) => {
+  const started = process.hrtime.bigint();
+  await next();
+  const elapsed = Number(process.hrtime.bigint() - started) / 1e9;
+  const route = normalizeRoute(new URL(c.req.url).pathname);
+  httpRequests.inc({ route, method: c.req.method, status: c.res.status });
+  httpRequestDuration.observe({ route }, elapsed);
+});
+
+/** Constant-time token comparison (hash both sides to equalise length). */
+function tokenMatches(provided: string, expected: string): boolean {
+  const a = createHash("sha256").update(provided).digest();
+  const b = createHash("sha256").update(expected).digest();
+  return timingSafeEqual(a, b);
+}
+
+// ---- metrics endpoint (Prometheus text format, or ?format=json) -----------
+
+app.get("/metrics", async (c) => {
+  if (!config.metricsEnabled) {
+    return c.json({ error: "metrics disabled (set METRICS_ENABLED=true)" }, 404);
+  }
+
+  // Optional bearer protection for public deployments: when METRICS_TOKEN is
+  // set, scrapes must send `Authorization: Bearer <token>` or X-Metrics-Token.
+  if (config.metricsToken) {
+    const auth = c.req.header("authorization") ?? "";
+    const bearer = /^Bearer\s+/i.test(auth)
+      ? auth.replace(/^Bearer\s+/i, "").trim()
+      : "";
+    const provided = bearer || c.req.header("x-metrics-token") || "";
+    if (!provided || !tokenMatches(provided, config.metricsToken)) {
+      c.header("www-authenticate", 'Bearer realm="metrics"');
+      return c.json({ error: "unauthorized" }, 401);
+    }
+  }
+
+  const buildLabels = {
+    version: config.version,
+    chain_id: String(config.chainId),
+    verify_mode: config.verifyMode,
+    settle_mode: config.settleMode,
+    nonce_store: getNonceStore().kind,
+    asset: config.asset,
+  };
+
+  const gauges: GaugeDefinition[] = [
+    {
+      name: "x402_nonces_tracked",
+      help: "Live entries in the active nonce store.",
+      samples: [{ value: await nonceCount() }],
+    },
+    {
+      name: "x402_settlements_recorded",
+      help: "Settlement records kept in memory by this instance.",
+      samples: [{ value: settlementCount() }],
+    },
+    {
+      name: "x402_uptime_seconds",
+      help: "Seconds since the gateway process started.",
+      samples: [{ value: Math.round(process.uptime() * 1000) / 1000 }],
+    },
+    {
+      name: "x402_build_info",
+      help: "Build and configuration info; always 1.",
+      samples: [{ labels: buildLabels, value: 1 }],
+    },
+  ];
+
+  const format = (c.req.query("format") ?? "").trim().toLowerCase();
+  const accept = (c.req.header("accept") ?? "").toLowerCase();
+  const wantsJson =
+    format === "json" ||
+    (format === "" &&
+      accept.includes("application/json") &&
+      !accept.includes("text/plain"));
+
+  if (wantsJson) {
+    const snapshot = registry.snapshot();
+    return c.json({
+      ok: true,
+      service: "jiuku-x402-gateway",
+      timestamp: new Date().toISOString(),
+      ...snapshot,
+      gauges: {
+        x402_nonces_tracked: await nonceCount(),
+        x402_settlements_recorded: settlementCount(),
+        x402_uptime_seconds: Math.round(process.uptime() * 1000) / 1000,
+      },
+      build: buildLabels,
+    });
+  }
+
+  c.header("content-type", "text/plain; version=0.0.4; charset=utf-8");
+  c.header("cache-control", "no-store");
+  return c.body(registry.render() + renderGauges(gauges));
+});
 
 app.get("/healthz", async (c) =>
   c.json({
@@ -58,6 +180,7 @@ app.get("/healthz", async (c) =>
     nonceStore: getNonceStore().kind,
     noncesTracked: await nonceCount(),
     settlements: settlementCount(),
+    metricsEnabled: config.metricsEnabled,
     pricing: {
       defaultUsd: config.pricing.defaultUsd,
       endpoints: Object.keys(config.pricing.endpoints),
@@ -85,6 +208,7 @@ app.get("/v1/pricing", (c) =>
 // Accepts the PAYMENT-SIGNATURE header or { "paymentSignature": "<base64>" }.
 app.post("/v1/settle", async (c) => {
   if (!isSettlementEnabled()) {
+    settlements.inc({ outcome: "disabled" });
     return c.json(
       {
         error: "settlement disabled",
@@ -104,6 +228,7 @@ app.post("/v1/settle", async (c) => {
     header = body.paymentSignature;
   }
   if (!header) {
+    malformedPayments.inc({ endpoint: "settle" });
     return c.json(
       {
         error:
@@ -115,6 +240,7 @@ app.post("/v1/settle", async (c) => {
 
   const payment = parsePaymentSignature(header);
   if (!payment) {
+    malformedPayments.inc({ endpoint: "settle" });
     return c.json({ error: "malformed PAYMENT-SIGNATURE" }, 400);
   }
 
@@ -174,6 +300,7 @@ app.all("/v1/*", async (c) => {
 
   // No payment -> 402 challenge quoting the tier-resolved price.
   if (!paymentHeader) {
+    paymentChallenges.inc({ tier: quote.tier });
     const payload = buildPaymentRequired(
       resourceUrl,
       quote.priceBaseUnits,
@@ -187,11 +314,13 @@ app.all("/v1/*", async (c) => {
   // Parse and verify the payment against the quoted amount.
   const payment = parsePaymentSignature(paymentHeader);
   if (!payment) {
+    malformedPayments.inc({ endpoint: "query" });
     return c.json({ error: "malformed PAYMENT-SIGNATURE" }, 400);
   }
 
   const result = await verifyPayment(payment, resourceUrl, quote.priceBaseUnits);
   if (!result.ok) {
+    paymentsRejected.inc({ reason: normalizeRejectReason(result.reason) });
     c.header("x-payment-error", result.reason ?? "unknown");
     return c.json(
       { error: "payment verification failed", reason: result.reason },
@@ -210,8 +339,14 @@ app.all("/v1/*", async (c) => {
       indicator: quote.indicator,
     }))
   ) {
+    replaysRejected.inc();
     return c.json({ error: "nonce already used (replay detected)" }, 402);
   }
+
+  // Payment accepted: the nonce is spent and the amount is booked as revenue
+  // even if the upstream call below turns out to be unavailable.
+  paymentsVerified.inc({ tier: quote.tier });
+  revenueBaseUnits.inc({ tier: quote.tier }, Number(result.amount ?? 0n));
 
   // Verified -> forward to Jiuku.
   const path = url.pathname + url.search;
@@ -227,6 +362,7 @@ app.all("/v1/*", async (c) => {
       },
     );
   } catch (error) {
+    upstreamErrors.inc();
     return c.json(
       {
         error: "upstream unavailable",
@@ -235,6 +371,8 @@ app.all("/v1/*", async (c) => {
       502,
     );
   }
+
+  queriesServed.inc({ tier: quote.tier });
 
   // Attach a payment receipt (nonce lets the caller settle later; price /
   // tier / indicator record which quote was paid).

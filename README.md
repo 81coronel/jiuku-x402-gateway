@@ -18,6 +18,7 @@ This gateway puts that payment layer in front of a **medical data query service 
 - No API keys or accounts are needed — the payment itself is the credential
 - The upstream data service stays private: the gateway proxies to it over a private network
 - Payment receipts are returned with every response, giving agents a verifiable billing trail
+- Operational metrics at `GET /metrics` — Prometheus text format with request, challenge, verification, replay, upstream and settlement counters plus runtime gauges
 
 ## Architecture
 
@@ -220,6 +221,64 @@ Behaviour:
 
 > Scope note: settlement records (`GET /v1/settle/:nonce`) are still kept in memory per instance; only nonce replay protection is pluggable today.
 
+## Metrics (`GET /metrics`)
+
+Operators get a Prometheus-compatible scrape endpoint. It is **free and unauthenticated by default** (protect it with `METRICS_TOKEN` or keep it on the private interface when the gateway is public):
+
+```bash
+curl -s "http://127.0.0.1:8080/metrics"                 # Prometheus text format (0.0.4)
+curl -s "http://127.0.0.1:8080/metrics?format=json"     # JSON snapshot (or Accept: application/json)
+curl -s -H "Authorization: Bearer $METRICS_TOKEN" "http://127.0.0.1:8080/metrics"
+```
+
+```
+# HELP x402_http_requests_total Total HTTP requests handled, by normalised route, method and status code.
+# TYPE x402_http_requests_total counter
+x402_http_requests_total{method="POST",route="/v1/query",status="402"} 4
+x402_http_requests_total{method="POST",route="/v1/query",status="200"} 2
+# TYPE x402_payment_challenges_total counter
+x402_payment_challenges_total{tier="indicator"} 3
+x402_payment_challenges_total{tier="default"} 1
+# TYPE x402_payments_verified_total counter
+x402_payments_verified_total{tier="indicator"} 2
+# TYPE x402_queries_served_total counter
+x402_queries_served_total{tier="indicator"} 2
+# TYPE x402_revenue_base_units_total counter
+x402_revenue_base_units_total{tier="indicator"} 100000
+# TYPE x402_nonces_tracked gauge
+x402_nonces_tracked 2
+# TYPE x402_build_info gauge
+x402_build_info{asset="0x3812...",chain_id="2368",nonce_store="memory",settle_mode="disabled",verify_mode="local",version="0.1.0"} 1
+```
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `x402_http_requests_total` | counter | `route`, `method`, `status` | Every HTTP request handled by the gateway |
+| `x402_http_request_duration_seconds` | histogram | `route` | Request latency (buckets `0.005 … 10`s) |
+| `x402_payment_challenges_total` | counter | `tier` | `402` challenges issued (unpaid requests), by matched pricing tier |
+| `x402_payments_verified_total` | counter | `tier` | Payments accepted after EIP-3009 verification |
+| `x402_payments_rejected_total` | counter | `reason` | Verification failures, by normalised code (`amount_below_price`, `recipient_mismatch`, `outside_time_window`, `invalid_signature`, `invalid_value`, `facilitator_rejected`, `facilitator_error`, `facilitator_unreachable`, `other`) |
+| `x402_replays_rejected_total` | counter | — | Paid retries rejected because the nonce was already spent |
+| `x402_malformed_payments_total` | counter | `endpoint` (`query`/`settle`) | Missing or unparseable `PAYMENT-SIGNATURE` |
+| `x402_queries_served_total` | counter | `tier` | Paid queries successfully forwarded to the upstream query service |
+| `x402_upstream_errors_total` | counter | — | Paid queries that failed because upstream was unavailable (`502`) |
+| `x402_revenue_base_units_total` | counter | `tier` | Verified payment amounts in asset base units (sum of `amount`, 6-decimal USDC-style units) |
+| `x402_settlements_total` | counter | `outcome` (`settled`/`already_settled`/`rejected`/`failed`/`disabled`) | `POST /v1/settle` attempts |
+| `x402_settlement_duration_seconds` | histogram | `outcome` | Time spent in settlement (local re-verify + facilitator call) |
+| `x402_nonces_tracked` | gauge | — | Live entries in the active nonce store (`memory`/`file`/`redis`) |
+| `x402_settlements_recorded` | gauge | — | Settlement records kept in memory by this instance |
+| `x402_uptime_seconds` | gauge | — | Seconds since the process started |
+| `x402_build_info` | gauge | `version`, `chain_id`, `verify_mode`, `settle_mode`, `nonce_store`, `asset` | Always `1`; config fingerprint for dashboards |
+
+Behaviour:
+
+- **Bounded cardinality**: `route` is normalised (`/healthz`, `/metrics`, `/v1/pricing`, `/v1/settle`, `/v1/settle/:nonce`, `/v1/query`, `/v1/other`, `/other`), so unknown paths or scanner probes never create new series. Rejection `reason`s are mapped to stable codes — the raw message (`amount below price (need 50000, got 10000)`) never becomes a label.
+- **Accounting**: a verified payment increments `x402_payments_verified_total` and `x402_revenue_base_units_total` as soon as the nonce is consumed (the money was accepted), while `x402_queries_served_total` only counts when the upstream call succeeded. A `502` therefore shows up as `upstream_errors_total` without a served query.
+- **Per process**: metrics live in memory and reset on restart. With several replicas, scrape each one (or aggregate in Prometheus); there is no shared metrics store.
+- **JSON snapshot**: `?format=json` (or `Accept: application/json`) returns `{ ok, service, timestamp, counters, histograms, gauges, build }` for dashboards that prefer JSON.
+- **Protection**: set `METRICS_TOKEN=<secret>` to require `Authorization: Bearer <token>` (or `X-Metrics-Token: <token>`); missing/wrong tokens get `401` with `WWW-Authenticate: Bearer`. Set `METRICS_ENABLED=false` to make `/metrics` answer `404`.
+- `/metrics` is registered outside `/v1/*`, so it is never paywalled; it is counted in `x402_http_requests_total{route="/metrics"}` like any other request (a scrape shows up on the *next* scrape).
+
 ## Configuration
 
 | Env var | Default | Meaning |
@@ -241,6 +300,8 @@ Behaviour:
 | `NONCE_FILE` | `.data/nonces.json` | JSON file used when `NONCE_STORE=file` |
 | `REDIS_URL` | `redis://127.0.0.1:6379` | Redis connection when `NONCE_STORE=redis` (`redis://`, `rediss://`) |
 | `NONCE_KEY_PREFIX` | `jiuku:x402:nonce:` | Redis key prefix when `NONCE_STORE=redis` |
+| `METRICS_ENABLED` | `true` | `false` makes `GET /metrics` answer `404` |
+| `METRICS_TOKEN` | unset | When set, `/metrics` requires `Authorization: Bearer <token>` (or `X-Metrics-Token`) |
 
 ## Production deployment (cloud gateway + private upstream)
 
@@ -270,7 +331,7 @@ Internet (Agents) -> [ Cloud server :8080 x402 gateway ]
 npm test
 ```
 
-Covers: valid payment accepted, underpayment rejected, wrong recipient rejected, expired authorization rejected, tampered signature rejected, nonce replay rejected, settlement (`POST /v1/settle`): facilitator settle call shape, idempotent retries, body/header signature input, facilitator rejection/error handling, disabled mode, nonce lookup, and query-then-settle end-to-end; tiered pricing (`test/pricing.test.ts`): `PRICING_TIERS` parsing and validation, precedence (indicator > endpoint > default), indicator extraction from body vs query string, per-tier `402` quotes, per-tier verification/receipts, `GET /v1/pricing`, nonce price metadata, and settlement re-verification against the recorded tier price; nonce persistence (`test/nonce.test.ts`): `MemoryNonceStore` / `FileNonceStore` / `RedisNonceStore` semantics (consume once, replay rejection, TTL expiry, metadata round-trip), file store restart survival, atomic concurrent writes, fail-closed corrupt file, Redis `SET NX PX` command shape, `SCAN` counting, prefix isolation, AUTH/SELECT from `REDIS_URL`, reconnect after a dropped connection, `NONCE_STORE` parsing, and HTTP replay rejection across a simulated restart.
+Covers: valid payment accepted, underpayment rejected, wrong recipient rejected, expired authorization rejected, tampered signature rejected, nonce replay rejected, settlement (`POST /v1/settle`): facilitator settle call shape, idempotent retries, body/header signature input, facilitator rejection/error handling, disabled mode, nonce lookup, and query-then-settle end-to-end; tiered pricing (`test/pricing.test.ts`): `PRICING_TIERS` parsing and validation, precedence (indicator > endpoint > default), indicator extraction from body vs query string, per-tier `402` quotes, per-tier verification/receipts, `GET /v1/pricing`, nonce price metadata, and settlement re-verification against the recorded tier price; nonce persistence (`test/nonce.test.ts`): `MemoryNonceStore` / `FileNonceStore` / `RedisNonceStore` semantics (consume once, replay rejection, TTL expiry, metadata round-trip), file store restart survival, atomic concurrent writes, fail-closed corrupt file, Redis `SET NX PX` command shape, `SCAN` counting, prefix isolation, AUTH/SELECT from `REDIS_URL`, reconnect after a dropped connection, `NONCE_STORE` parsing, and HTTP replay rejection across a simulated restart; metrics (`test/metrics.test.ts`): counter/histogram registry primitives (label sorting, escaping, cumulative buckets, `+Inf`, sum/count, invalid observations), `normalizeRoute` / `normalizeRejectReason` / `normalizeSettlementOutcome` mapping, Prometheus text output (`HELP`/`TYPE`, build info, runtime gauges), challenge/verification/rejection/replay/malformed/upstream counters, per-tier revenue, settlement outcome counters, bounded route labels for unknown paths, JSON snapshot (`?format=json` and `Accept`), `METRICS_TOKEN` bearer protection and the `METRICS_ENABLED=false` kill switch.
 
 ## Roadmap
 
@@ -278,7 +339,7 @@ Covers: valid payment accepted, underpayment rejected, wrong recipient rejected,
 - [x] Pricing tiers per endpoint / indicator
 - [x] Pluggable nonce store: file + Redis adapters for restarts and multi-instance deployments
 - [x] Agent demo client (`examples/agent-call.ts`)
-- [ ] Metrics endpoint (`/metrics`)
+- [x] Metrics endpoint (`/metrics`)
 
 ## License
 

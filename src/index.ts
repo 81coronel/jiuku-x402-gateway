@@ -19,7 +19,8 @@ const server = serve({ fetch: app.fetch, port: config.port }, (info) => {
       `${config.nonceStore === "redis" ? ` (${config.nonceKeyPrefix}*)` : ""}, ` +
       `pricing default $${config.pricing.defaultUsd} ` +
       `(${Object.keys(config.pricing.indicators).length} indicator / ` +
-      `${Object.keys(config.pricing.endpoints).length} endpoint tiers))`,
+      `${Object.keys(config.pricing.endpoints).length} endpoint tiers), ` +
+      `metrics ${config.metricsEnabled ? (config.metricsToken ? "on (token-protected)" : "on") : "off"})`,
   );
 });
 
