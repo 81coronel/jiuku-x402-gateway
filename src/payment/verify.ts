@@ -73,19 +73,57 @@ function typedData(authorization: Eip3009Authorization, verifyingContract: strin
   };
 }
 
+const AUTHORIZATION_FIELDS = [
+  "from",
+  "to",
+  "value",
+  "validAfter",
+  "validBefore",
+  "nonce",
+] as const;
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/**
+ * Decode and structurally validate a PAYMENT-SIGNATURE header.
+ *
+ * The header is base64 (or base64url - Node's decoder accepts both) JSON:
+ * `{ signature: string, authorization: { from, to, value, validAfter,
+ * validBefore, nonce } }`. Unknown extra fields are preserved (forward
+ * compatible), but every required field must be a non-empty string.
+ *
+ * Returns null for anything that is not a well-formed payment so callers
+ * answer 400 (malformed) instead of running verification on garbage.
+ */
 export function parsePaymentSignature(header: string): PaymentSignature | null {
+  if (typeof header !== "string" || header.trim() === "") return null;
   try {
     const json = JSON.parse(
-      Buffer.from(header, "base64").toString("utf8"),
-    ) as PaymentSignature;
+      Buffer.from(header.trim(), "base64").toString("utf8"),
+    ) as unknown;
+    if (json === null || typeof json !== "object" || Array.isArray(json)) {
+      return null;
+    }
+    const candidate = json as {
+      signature?: unknown;
+      authorization?: unknown;
+    };
+    if (!isNonEmptyString(candidate.signature)) return null;
+    const authorization = candidate.authorization;
     if (
-      typeof json.signature !== "string" ||
-      typeof json.authorization !== "object" ||
-      json.authorization === null
+      authorization === null ||
+      typeof authorization !== "object" ||
+      Array.isArray(authorization)
     ) {
       return null;
     }
-    return json;
+    const fields = authorization as Record<string, unknown>;
+    for (const field of AUTHORIZATION_FIELDS) {
+      if (!isNonEmptyString(fields[field])) return null;
+    }
+    return json as PaymentSignature;
   } catch {
     return null;
   }
