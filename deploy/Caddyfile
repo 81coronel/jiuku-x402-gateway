@@ -1,0 +1,28 @@
+# Caddyfile - TLS reverse proxy in front of the x402 gateway (same host).
+#
+# Caddy obtains and renews a Let's Encrypt certificate automatically, so the
+# gateway itself can bind HOST=127.0.0.1 and never terminate TLS.
+#
+#   sudo cp deploy/Caddyfile /etc/caddy/Caddyfile
+#   sudo systemctl reload caddy
+#
+# Replace gateway.example.com with your domain (A record -> this server).
+
+gateway.example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8080
+
+	# x402 headers must reach the agent untouched.
+	header_up X-Forwarded-For {remote_host}
+	header_up X-Forwarded-Proto {scheme}
+
+	# /metrics is protected by METRICS_TOKEN at the gateway; do not expose it
+	# to the whole internet from the proxy either (optional extra layer):
+	# @metrics path /metrics
+	# respond @metrics 403
+
+	log {
+		output file /var/log/caddy/gateway-access.log
+		format json
+	}
+}

@@ -38,6 +38,25 @@ export function parseNonceStoreKind(raw: string | undefined): NonceStoreKind {
   );
 }
 
+/**
+ * HOST selects the interface the HTTP server binds to.
+ *   unset / blank -> 0.0.0.0 (listen on all interfaces; container / direct-exposed default)
+ *   127.0.0.1     -> loopback only, for deployments behind a local TLS reverse proxy
+ *                    (Caddy / nginx on the same host) or a Tailscale-only listener.
+ * Anything with whitespace or characters that cannot appear in an IP / hostname
+ * throws at startup, so a typo fails loudly instead of binding the wrong interface.
+ */
+export function parseHost(raw: string | undefined): string {
+  const value = (raw ?? "").trim();
+  if (value === "") return "0.0.0.0";
+  if (!/^[0-9A-Za-z._:-]+$/.test(value)) {
+    throw new Error(
+      `Invalid HOST "${raw}": expected an IP address or hostname (e.g. 127.0.0.1, 0.0.0.0, ::)`,
+    );
+  }
+  return value;
+}
+
 /** Parse a boolean env var; unknown/blank falls back to `fallback`. */
 export function parseBool(raw: string | undefined, fallback: boolean): boolean {
   const value = (raw ?? "").trim().toLowerCase();
@@ -63,6 +82,9 @@ function readPackageVersion(): string {
 export const config = {
   version: readPackageVersion(),
   port: Number(process.env.PORT ?? 8080),
+  // Bind address. Behind a same-host reverse proxy set HOST=127.0.0.1 so the
+  // gateway is only reachable through TLS on 443 (see deploy.md).
+  host: parseHost(process.env.HOST),
 
   // Kite Chain (EIP-155)
   // Testnet: chainId 2368, rpc https://rpc-testnet.gokite.ai/

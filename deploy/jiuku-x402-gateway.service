@@ -1,0 +1,62 @@
+# systemd unit for the Jiuku x402 Gateway (single host, no Docker).
+#
+# Install:
+#   sudo adduser --system --group --home /opt/jiuku-x402-gateway gateway
+#   sudo cp -r . /opt/jiuku-x402-gateway            # repo checkout, owned by gateway
+#   sudo cp deploy/jiuku-x402-gateway.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now jiuku-x402-gateway
+#   journalctl -u jiuku-x402-gateway -f
+#
+# See deploy.md for the full walkthrough (env file, TLS reverse proxy, upgrade,
+# backups). The Service block below is deliberately conservative: it runs as an
+# unprivileged system user with a read-only filesystem except for the nonce
+# store directory, and it can only write to that one directory.
+
+[Unit]
+Description=Jiuku x402 Gateway (pay-per-call x402 gateway for the Jiuku medical data query service)
+Documentation=https://github.com/81coronel/jiuku-x402-gateway#production-deployment
+After=network-online.target redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gateway
+Group=gateway
+WorkingDirectory=/opt/jiuku-x402-gateway
+# The env file holds PAY_TO, UPSTREAM_URL, NONCE_STORE, METRICS_TOKEN ...
+# It is NOT in git; create it from deploy/gateway.env.example on first install.
+# `-` prefix: start even if the file is missing (the gateway then refuses to
+# start on its own because PAY_TO has no safe default in production).
+EnvironmentFile=-/etc/jiuku-x402-gateway.env
+ExecStart=/usr/bin/node /opt/jiuku-x402-gateway/dist/index.js
+Restart=on-failure
+RestartSec=3
+# Stop signals: index.ts traps SIGTERM/SIGINT, closes the HTTP server and the
+# nonce store (flushing pending file writes / closing Redis) before exiting.
+KillSignal=SIGTERM
+TimeoutStopSec=15
+# Graceful shutdown needs a little room; the gateway is stateless apart from
+# the nonce store directory.
+LimitNOFILE=65536
+
+# ---- hardening -------------------------------------------------------------
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=false
+RestrictRealtime=true
+SystemCallArchitectures=native
+# Writable only where runtime state lives (file-backed nonce store).
+ReadWritePaths=/var/lib/jiuku-x402-gateway
+
+[Install]
+WantedBy=multi-user.target

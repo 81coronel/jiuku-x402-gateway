@@ -284,6 +284,7 @@ Behaviour:
 | Env var | Default | Meaning |
 |---|---|---|
 | `PORT` | `8080` | Gateway listen port |
+| `HOST` | `0.0.0.0` | Bind address. Set `127.0.0.1` when a TLS reverse proxy (Caddy / nginx) runs on the same host; see [deploy.md](deploy.md) |
 | `CHAIN_ID` | `2368` | Kite chain id (2368 testnet / 2366 mainnet) |
 | `KITE_RPC_URL` | `https://rpc-testnet.gokite.ai/` | Kite RPC endpoint |
 | `PAY_TO` | — | Receiving wallet address (required) |
@@ -308,15 +309,34 @@ Behaviour:
 The gateway is designed to sit on a small public server while the data service stays on a private machine:
 
 ```
-Internet (Agents) -> [ Cloud server :8080 x402 gateway ]
+Internet (Agents) -> [ Cloud server: Caddy/nginx TLS :443 -> x402 gateway 127.0.0.1:8080 ]
                                 |  Tailscale / WireGuard private network
                                 v
                      [ Office machine :8090 Jiuku query service ]
 ```
 
 - Gateway: `docker compose up -d` (or `npm run build && npm start`) with a `.env` that is **not** committed.
-- Open port `8080` in the cloud firewall (or put a TLS reverse proxy on 443 in front).
+- Put TLS on 443 in front (Caddy or nginx), bind the gateway to loopback with `HOST=127.0.0.1`, and keep port `8080` closed in the cloud firewall.
 - The upstream address is only reachable over the private network, so medical data never leaves the private perimeter.
+
+**Full runbook: [deploy.md](deploy.md)** — prerequisites (Node, Tailscale), installation, `/etc/jiuku-x402-gateway.env`, the systemd unit, TLS reverse proxy templates, Docker Compose alternative, upgrading, backup/restore, monitoring and alerts, post-deploy smoke test, troubleshooting table and a security checklist.
+
+Deployment assets shipped in this repo:
+
+| File | Purpose |
+|---|---|
+| [`deploy/jiuku-x402-gateway.service`](deploy/jiuku-x402-gateway.service) | systemd unit: unprivileged `gateway` user, `Restart=on-failure`, SIGTERM graceful stop, hardened sandbox (`ProtectSystem=strict`, only `/var/lib/jiuku-x402-gateway` writable) |
+| [`deploy/gateway.env.example`](deploy/gateway.env.example) | production env template for `/etc/jiuku-x402-gateway.env` (loopback bind, file nonce store under `/var/lib`, token-protected metrics) |
+| [`deploy/Caddyfile`](deploy/Caddyfile) | Caddy reverse proxy with automatic Let's Encrypt TLS |
+| [`deploy/nginx.conf`](deploy/nginx.conf) | nginx + certbot alternative, `/metrics` restricted to loopback / tailnet |
+
+Quick systemd install (see [deploy.md](deploy.md) for the env file and TLS steps):
+
+```bash
+sudo cp deploy/jiuku-x402-gateway.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now jiuku-x402-gateway
+journalctl -u jiuku-x402-gateway -f
+```
 
 ## Security notes
 
@@ -342,6 +362,7 @@ Covers: valid payment accepted, underpayment rejected, wrong recipient rejected,
 - [x] Agent demo client (`examples/agent-call.ts`)
 - [x] Metrics endpoint (`/metrics`)
 - [x] Unit tests for challenge generation, `PAYMENT-SIGNATURE` parsing and verification edge cases
+- [x] Deployment documentation (`deploy.md`) with systemd unit and reverse proxy templates (`deploy/`)
 
 ## License
 
